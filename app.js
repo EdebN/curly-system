@@ -7,22 +7,22 @@
   "Australian Ibis",
   "Australian Raven (corvus coronoides)",
   "Australian Ringneck",
-  "Black flying fox",
   "Black-bellied Plover (Pluvialis squatarola)",
   "Carnaby’s Black-Cockatoo",
   "Fairy Martin (Petrochelidon ariel)",
+  "Galah (Eolophus roseicapilla)",
   "Greater Sand Plover (Anarhynchus leschenaultii)",
   "Hooded Plover (Thinornis cucullatus)",
   "House sparrow",
   "Laughing Dove",
   "Laughing Kookaburra (Dacelo novaguineae)",
-  "Little Red Flying Fox",
   "Mallard",
   "Nankeen Kestrel (Falco cenchroides)",
   "Red capped Plover (Anarhynchus ruficapillus)",
   "Red Collared Lorikeet",
   "Red-tailed Black Cockatoo (Calyptorhynchus banksii)",
   "Sacred Kingfisher",
+  "Silver Gull",
   "Tawny Frogmouth",
   "Welcome Swallow (Hirundo neoxena)",
   "Western Australian Magpie",
@@ -373,34 +373,137 @@
     return { median, p90, samples: timings.length };
   }
   async function createYoloRuntimeSession(bytes, preference) {
-    if (!window.ort || !window.ort.InferenceSession) throw new Error('ONNX Runtime Web did not load. Check internet access and reload.');
-    if (window.ort.env && window.ort.env.wasm) { window.ort.env.wasm.numThreads = 1; window.ort.env.wasm.proxy = false; }
-    // Ask the browser for its high-performance GPU adapter (Metal on supported Macs).
-    // This is a hint, not a guarantee that the OS will select a discrete GPU.
+    if (!window.ort || !window.ort.InferenceSession) {
+      throw new Error('ONNX Runtime Web did not load. Check internet access and reload.');
+    }
+    if (window.ort.env && window.ort.env.wasm) {
+      window.ort.env.wasm.numThreads = 1;
+      window.ort.env.wasm.proxy = false;
+    }
     if (window.ort.env && window.ort.env.webgpu) {
       try { window.ort.env.webgpu.powerPreference = 'high-performance'; } catch (_) {}
     }
-    const options = { graphOptimizationLevel: 'all', executionMode: 'sequential', enableCpuMemArena: false, enableMemPattern: false };
-    // Use ONNX Runtime WebGPU's default layout selection; do not force NCHW.
-    const webgpuProvider = 'webgpu';
-    const webgpuAvailable = !!(navigator.gpu && window.ort.env && window.ort.env.webgpu);
-    if (preference === 'webgpu' && !webgpuAvailable) throw new Error('WebGPU is unavailable in this browser. Use Automatic or Standard CPU instead.');
-    if (preference === 'wasm') return { session: await window.ort.InferenceSession.create(bytes, { ...options, executionProviders: ['wasm'] }), provider: 'WASM (CPU)' };
-    if (preference === 'webgpu') return { session: await window.ort.InferenceSession.create(bytes, { ...options, executionProviders: [webgpuProvider, 'wasm'] }), provider: 'WebGPU (Metal-backed where supported)' };
-    const candidates = []; const failures = [];
-    if (webgpuAvailable) { try { candidates.push({ session: await window.ort.InferenceSession.create(bytes, { ...options, executionProviders: [webgpuProvider, 'wasm'] }), provider: 'WebGPU (Metal-backed where supported)' }); } catch (e) { failures.push('WebGPU: ' + e.message); } }
-    try { candidates.push({ session: await window.ort.InferenceSession.create(bytes, { ...options, executionProviders: ['wasm'] }), provider: 'WASM (CPU)' }); } catch (e) { failures.push('CPU: ' + e.message); }
-    if (!candidates.length) throw new Error('No ONNX execution backend could initialise. ' + failures.join(' | '));
-    if (candidates.length === 1) return candidates[0];
-    $('rfStatus').textContent = 'Benchmarking Apple GPU and CPU on this device…';
+
+    const options = {
+      graphOptimizationLevel: 'all',
+      executionMode: 'sequential',
+      enableCpuMemArena: false,
+      enableMemPattern: false
+    };
+
+    const hasWebGpuApi = !!(navigator.gpu && window.ort.env && window.ort.env.webgpu);
+    const failures = [];
+
+    async function createStrictWebGpuSession() {
+      if (!hasWebGpuApi) {
+        throw new Error('WebGPU API is unavailable. Check browser support and hardware acceleration.');
+      }
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) {
+        throw new Error('The browser exposes navigator.gpu but returned no GPU adapter.');
+      }
+      // Deliberately omit WASM from this provider list. Unsupported GPU operators
+      // must fail visibly instead of silently executing on the CPU.
+      const session = await window.ort.InferenceSession.create(bytes, {
+        ...options,
+        executionProviders: ['webgpu']
+      });
+      return {
+        session,
+        provider: 'WebGPU',
+        adapter: adapter.info || null
+      };
+    }
+
+    if (preference === 'wasm') {
+      return {
+        session: await window.ort.InferenceSession.create(bytes, {
+          ...options,
+          executionProviders: ['wasm']
+        }),
+        provider: 'WASM (CPU)'
+      };
+    }
+
+    if (preference === 'webgpu') {
+      const gpu = await createStrictWebGpuSession();
+      return { session: gpu.session, provider: 'WebGPU (GPU-only)' };
+    }
+
+    const candidates = [];
+    if (hasWebGpuApi) {
+      try {
+        candidates.push(await createStrictWebGpuSession());
+      } catch (error) {
+        const detail = error && (error.stack || error.message) || String(error);
+        failures.push('WebGPU initialisation: ' + detail);
+      }
+    } else {
+      failures.push('WebGPU unavailable: navigator.gpu or ONNX Runtime WebGPU support is missing.');
+    }
+
+    try {
+      candidates.push({
+        session: await window.ort.InferenceSession.create(bytes, {
+          ...options,
+          executionProviders: ['wasm']
+        }),
+        provider: 'WASM (CPU)'
+      });
+    } catch (error) {
+      const detail = error && (error.stack || error.message) || String(error);
+      failures.push('WASM initialisation: ' + detail);
+    }
+
+    if (!candidates.length) {
+      throw new Error('No ONNX execution backend could initialise. ' + failures.join(' | '));
+    }
+    if (candidates.length === 1) {
+      if (failures.length) log('Backend diagnostics: ' + failures.join(' | '), 'warn');
+      return candidates[0];
+    }
+
+    $('rfStatus').textContent = 'Benchmarking GPU-only WebGPU and CPU WASM…';
     const measured = [];
-    for (const candidate of candidates) { try { candidate.timing = await benchmarkYoloSession(candidate.session, measured.length + 17); measured.push(candidate); } catch (e) { failures.push(candidate.provider + ' benchmark: ' + e.message); if (candidate.session.release) await candidate.session.release(); } }
-    if (!measured.length) throw new Error('Both inference backends failed their benchmark. ' + failures.join(' | '));
-    measured.sort((x, y) => x.timing.median - y.timing.median);
+    for (const candidate of candidates) {
+      try {
+        candidate.timing = await benchmarkYoloSession(candidate.session, measured.length + 17);
+        measured.push(candidate);
+      } catch (error) {
+        const detail = error && (error.stack || error.message) || String(error);
+        failures.push(candidate.provider + ' benchmark: ' + detail);
+        if (candidate.session && typeof candidate.session.release === 'function') {
+          try { await candidate.session.release(); } catch (_) {}
+        }
+      }
+    }
+
+    if (!measured.length) {
+      throw new Error('All ONNX backends failed their benchmark. ' + failures.join(' | '));
+    }
+
+    measured.sort((a, b) => a.timing.median - b.timing.median);
     const winner = measured[0];
-    for (const candidate of measured.slice(1)) if (candidate.session.release) await candidate.session.release();
-    log('Automatic ONNX benchmark: ' + measured.map(x => x.provider + ' median ' + x.timing.median.toFixed(1) + ' ms / p90 ' + x.timing.p90.toFixed(1) + ' ms').join(' · ') + '. Selected ' + winner.provider + '.');
-    return { session: winner.session, provider: winner.provider + ' · benchmark ' + winner.timing.median.toFixed(1) + ' ms' };
+    for (const candidate of measured.slice(1)) {
+      if (candidate.session && typeof candidate.session.release === 'function') {
+        try { await candidate.session.release(); } catch (_) {}
+      }
+    }
+
+    log('Automatic ONNX benchmark: ' +
+      measured.map(item => item.provider + ' median ' +
+        item.timing.median.toFixed(1) + ' ms / p90 ' +
+        item.timing.p90.toFixed(1) + ' ms').join(' · ') +
+      '. Selected ' + winner.provider + '.');
+
+    if (failures.length) {
+      log('Backend diagnostics: ' + failures.join(' | '), 'warn');
+    }
+
+    return {
+      session: winner.session,
+      provider: winner.provider + ' · benchmark ' + winner.timing.median.toFixed(1) + ' ms'
+    };
   }
   async function installYoloRuntime(bytes, modelName, preference) {
     const result = await createYoloRuntimeSession(bytes, preference);
@@ -847,7 +950,7 @@
         : 'No detections passed the confidence threshold. Lower the confidence slider to inspect weaker candidates.';
     } catch (error) {
       $('rfStatus').textContent = 'YOLO inference error: ' + error.message;
-      log('YOLO inference failed: ' + error.message, 'error');
+      log('YOLO inference failed: ' + (error && (error.stack || error.message) || String(error)), 'error');
     } finally { state.rfBusy = false; }
   }
 
